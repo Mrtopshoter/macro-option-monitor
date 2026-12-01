@@ -72,6 +72,15 @@
       padding: 12px 0;
     }
 
+    /* Phone viewports: the wrapped topbar is taller than the screen.
+       A sticky block that tall pins and leaves almost no scrollable area. */
+    @media (max-width: 900px) {
+      .topbar {
+        position: static;
+        box-shadow: none;
+      }
+    }
+
     .topbar-main {
       display: flex;
       flex-wrap: wrap;
