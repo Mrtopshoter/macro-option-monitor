@@ -169,7 +169,7 @@
     }
 
     .stress-num {
-      font-size: 20px;
+      font-size: 13px;
       font-weight: 800;
       line-height: 1;
     }
@@ -738,6 +738,11 @@
       color: var(--muted);
       font-size: 13px;
       padding: 14px 0 28px;
+    }
+
+    /* 非标题文字锁定同一字号；仅页面标题、区块标题更大 */
+    body, button, input, select, textarea, .btn, .badge, .meta-line, .scenario-note, .toast {
+      font-size: 13px;
     }
   </style>
 </head>
@@ -2311,6 +2316,10 @@ window.__INITIAL_MARKET_DATA__ = {"generatedAt":"2026-11-20 23:56 BJT (10:56 ET)
       }
 
       window.addEventListener('DOMContentLoaded', () => {
+        if (window.Chart) {
+          Chart.defaults.font.size = 13;
+          Chart.defaults.font.family = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+        }
         renderScenarioButtons();
         buildIndicatorCards();
         buildChecklists();
