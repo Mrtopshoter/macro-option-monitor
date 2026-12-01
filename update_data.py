@@ -211,17 +211,26 @@ def fetch_yahoo_fallback(symbol: str, range_str: str = "6mo") -> Dict[str, Any]:
 
 
 def fetch_cross_asset_series(cboe_sym: str, yf_sym: str) -> Dict[str, Any]:
+    # Cboe 为主源；Yahoo 始终拉取，用于补齐 Cboe 序列缺失的日期。
+    # 背景：Cboe delayed_quotes 的个股历史序列（如 NVDA）会比其指数 CSV 慢一个交易日，
+    # 旧逻辑在 Cboe 能给出最新价时直接返回，导致 history 出现整行缺失（NVDA=null）。
     res = fetch_cboe_equity_or_index_history(cboe_sym)
-    if res["latest"] is not None and (res["series"] or cboe_sym == "_VIX"):
-        return res
+    gap_filled: List[str] = []
     try:
         yf_res = fetch_yahoo_fallback(yf_sym, "6mo")
-        if not res["series"]:
-            res["series"] = yf_res["series"]
+        for d_str, v in yf_res["series"].items():
+            if d_str not in res["series"]:
+                res["series"][d_str] = v
+                gap_filled.append(d_str)
         if res["latest"] is None:
             res["latest"] = yf_res["latest"]
+        if res["prev_close"] is None:
+            res["prev_close"] = yf_res["prev_close"]
+        if res["timestamp"] is None:
+            res["timestamp"] = yf_res["timestamp"]
     except Exception:
         pass
+    res["gapFilledDates"] = sorted(gap_filled)
     return res
 
 
@@ -520,42 +529,92 @@ def build_dataset() -> Dict[str, Any]:
     sorted_common = sorted(common_dates) if common_dates else []
     aligned_date = sorted_common[-1] if sorted_common else vix_date
 
-    def aligned_or_latest(ck: str, yf_sym: str, default: float) -> float:
-        if aligned_date in cboe_series.get(ck, {}):
-            return cboe_series[ck][aligned_date]
-        val, _ = latest_val(ck, yf_sym, default)
+    # ---- 逐字段口径追踪（问题1修复）----
+    # marketContext 混合了三种口径：Cboe 对齐结算日收盘、CNBC 盘中实时覆写、写死兜底值。
+    # 旧版 JSON 只给顶层三个日期，无法确认每个字段实际是哪天的数据，且兜底触发无任何标记。
+    # 现为每个字段记录 {source, date/timeRaw}，兜底触发的字段名汇总到 dataQuality.fallbackUsed。
+    field_meta: Dict[str, Dict[str, Any]] = {}
+    fallback_used: List[str] = []
+
+    def _meta(field: str, source: str, date: Optional[str] = None, time_raw: Optional[str] = None) -> None:
+        m: Dict[str, Any] = {"source": source}
+        if date:
+            m["date"] = date
+        if time_raw:
+            m["timeRaw"] = time_raw
+        field_meta[field] = m
+
+    def aligned_or_latest(field: str, ck: str, yf_sym: str, default: float) -> float:
+        cb = cboe_series.get(ck, {})
+        if aligned_date in cb:
+            _meta(field, "cboe_aligned_close", date=aligned_date)
+            return cb[aligned_date]
+        yf_s = yf_data.get(yf_sym, {}).get("series", {})
+        if not cb and not yf_s:
+            _meta(field, "fallback_default")
+            if field not in fallback_used:
+                fallback_used.append(field)
+            return default
+        val, d = latest_val(ck, yf_sym, default)
+        _meta(field, "latest_available_close", date=d)
         return val
+
+    def rt_or_aligned(field: str, rt_sym: str, ck: str, yf_sym: str, default: float) -> float:
+        q = rt_quotes.get(rt_sym)
+        if q and q.get("price"):
+            # CNBC 时间字符串格式不稳定，存原文不做解析，避免把日期猜错
+            _meta(field, "cnbc_realtime", time_raw=str(q.get("time") or "") or None)
+            return q["price"]
+        return aligned_or_latest(field, ck, yf_sym, default)
 
     # 叠加 0 延迟 CNBC 盘中实时逐笔报价（消除 Cboe 免费 CDN 的 15 分钟延迟与日内未结算盲区）
     rt_quotes = fetch_cnbc_realtime_quotes()
     if rt_quotes:
         print(f"  ✓ CNBC 0延迟实时流已接入 ({len(rt_quotes)} 个核心标的实时覆盖)")
 
+    spx_spot_source = "cboe_option_chain"
     if "NVDA" in rt_quotes:
         nvda_spot = rt_quotes["NVDA"]["price"]
         nvda_vs_sma50_pct = round(((nvda_spot - nvda_sma50) / nvda_sma50) * 100.0, 2) if nvda_sma50 else 0.0
         nvda_dd60_pct = round(((nvda_spot - nvda_high60) / nvda_high60) * 100.0, 2) if nvda_high60 else 0.0
+        _meta("nvdaSpot", "cnbc_realtime", time_raw=str(rt_quotes["NVDA"].get("time") or "") or None)
+    else:
+        _meta("nvdaSpot", "cboe_or_yahoo_latest_quote", date=(nvda_dates[-1] if nvda_dates else None))
 
     if ".SPX" in rt_quotes:
         spx_rt = rt_quotes[".SPX"]["price"]
         spx_chain["spot"] = spx_rt
+        spx_spot_source = "cnbc_realtime"
         if spx_chain.get("gammaFlipStrike"):
             spx_chain["spotVsFlipPct"] = round(
                 ((spx_rt - spx_chain["gammaFlipStrike"]) / spx_chain["gammaFlipStrike"]) * 100.0, 2
             )
 
-    vix_aligned = aligned_or_latest("VIX", "^VIX", 28.44)
-    vix_live = rt_quotes.get(".VIX", {}).get("price") or (
-        round(float(yf_vix_latest), 2) if yf_vix_latest else vix_aligned
-    )
-    vix9d_live = rt_quotes.get(".VIX9D", {}).get("price") or aligned_or_latest("VIX9D", "^VIX9D", 29.26)
-    vix3m_live = rt_quotes.get(".VIX3M", {}).get("price") or aligned_or_latest("VIX3M", "^VIX3M", 27.03)
-    vvix_live = rt_quotes.get(".VVIX", {}).get("price") or aligned_or_latest("VVIX", "^VVIX", 127.10)
-    skew_live = aligned_or_latest("SKEW", "^SKEW", 140.86)
-    dspx_official = rt_quotes.get(".DSPX", {}).get("price") or aligned_or_latest("DSPX", "^DSPX", 37.16)
-    vixeq_live = rt_quotes.get(".VIXEQ", {}).get("price") or aligned_or_latest("VIXEQ", "^VIXEQ", 46.87)
-    cor1m_live = rt_quotes.get(".COR1M", {}).get("price") or aligned_or_latest("COR1M", "^COR1M", 30.22)
-    cor3m_live = cboe_series.get("COR3M", {}).get(aligned_date, 25.34)
+    vix_aligned = aligned_or_latest("vixCloseAligned", "VIX", "^VIX", 28.44)
+    if rt_quotes.get(".VIX", {}).get("price"):
+        vix_live = rt_quotes[".VIX"]["price"]
+        _meta("vixLive", "cnbc_realtime", time_raw=str(rt_quotes[".VIX"].get("time") or "") or None)
+    elif yf_vix_latest:
+        vix_live = round(float(yf_vix_latest), 2)
+        _meta("vixLive", "yahoo_or_cboe_intraday_quote", time_raw=vix_live_ts or None)
+    else:
+        vix_live = vix_aligned
+        field_meta["vixLive"] = dict(field_meta.get("vixCloseAligned", {"source": "cboe_aligned_close", "date": aligned_date}))
+    vix9d_live = rt_or_aligned("vix9d", ".VIX9D", "VIX9D", "^VIX9D", 29.26)
+    vix3m_live = rt_or_aligned("vix3m", ".VIX3M", "VIX3M", "^VIX3M", 27.03)
+    vvix_live = rt_or_aligned("vvix", ".VVIX", "VVIX", "^VVIX", 127.10)
+    skew_live = aligned_or_latest("skew", "SKEW", "^SKEW", 140.86)
+    dspx_official = rt_or_aligned("dspxOfficial", ".DSPX", "DSPX", "^DSPX", 37.16)
+    vixeq_live = rt_or_aligned("vixeq", ".VIXEQ", "VIXEQ", "^VIXEQ", 46.87)
+    cor1m_live = rt_or_aligned("cor1m", ".COR1M", "COR1M", "^COR1M", 30.22)
+    if aligned_date in cboe_series.get("COR3M", {}):
+        cor3m_live = cboe_series["COR3M"][aligned_date]
+        _meta("cor3m", "cboe_aligned_close", date=aligned_date)
+    else:
+        cor3m_live = 25.34
+        _meta("cor3m", "fallback_default")
+        if "cor3m" not in fallback_used:
+            fallback_used.append("cor3m")
 
     rt_vix_time = rt_quotes.get(".VIX", {}).get("time", "")
     if len(rt_vix_time) >= 10:
@@ -599,6 +658,18 @@ def build_dataset() -> Dict[str, Any]:
             }
         )
 
+    # history 空值校验（问题3修复的配套）：补缺后仍为空的行数要显形，不再静默出 null
+    history_null_counts = {
+        "spx": sum(1 for r in history_rows if r.get("spx") is None),
+        "nvda": sum(1 for r in history_rows if r.get("nvda") is None),
+    }
+    if history_null_counts["spx"] or history_null_counts["nvda"]:
+        print(
+            f"  ! history 空值校验: SPX 缺 {history_null_counts['spx']} 行, NVDA 缺 {history_null_counts['nvda']} 行"
+            "（Yahoo 补缺后仍缺，已记入 dataQuality.historyNullCounts）",
+            file=sys.stderr,
+        )
+
     # 从真实历史日期提取阶段一（9月下旬离散稳态）与阶段二（10月中旬 SKEW 峰值预警）的真实市场截面！
     def find_hist_near(target_prefix: str) -> Optional[Dict[str, Any]]:
         matches = [r for r in history_rows if r["date"].startswith(target_prefix)]
@@ -634,6 +705,13 @@ def build_dataset() -> Dict[str, Any]:
         "pcTotal5d": round(sum(x["pcTotal"] for x in pc_5d) / len(pc_5d), 2) if pc_5d else latest_pc["pcTotal"],
         "pcIndex5d": round(sum(x["pcIndex"] for x in pc_5d) / len(pc_5d), 2) if pc_5d else latest_pc["pcIndex"],
     }
+
+    # P/C 与自算字段的口径登记（问题1修复）
+    for _f in ("pcEquity5d", "pcTotal5d", "pcIndex5d", "pcSpx", "pcVix"):
+        _meta(_f, "cboe_daily_options_statistics", date=latest_pc["date"])
+    for _f in ("nvdaSma50", "nvdaHigh60", "nvdaVsSma50Pct", "nvdaDrawdown60Pct", "dspxImpliedFromFormula"):
+        _meta(_f, "computed_from_series", date=aligned_date)
+    _meta("spxSpot", spx_spot_source, time_raw=(str(rt_quotes[".SPX"].get("time") or "") or None) if spx_spot_source == "cnbc_realtime" else None)
 
     scenarios = {
         "live": {
@@ -783,7 +861,25 @@ def build_dataset() -> Dict[str, Any]:
             "pcSpx": latest_pc.get("pcSpx"),
             "pcVix": latest_pc.get("pcVix"),
         },
-        "spxChain": spx_chain,
+        # 逐字段口径：每个 marketContext 字段实际是哪天、哪个源的数据（问题1修复，纯新增、向后兼容）
+        "marketContextMeta": field_meta,
+        "dataQuality": {
+            "fallbackUsed": fallback_used,
+            "historyNullCounts": history_null_counts,
+            "historyRows": len(history_rows),
+            "crossAssetGapFilledDates": {
+                sym: yf_data.get(sym, {}).get("gapFilledDates", [])
+                for sym in ("^GSPC", "NVDA", "^VIX")
+            },
+        },
+        "spxChain": {
+            **spx_chain,
+            # GEX/Flip/Walls 由 Cboe 延迟期权链 OI 计算（基准为 lastTradeTime）；
+            # timestamp 是 Cboe 载荷自带时间、源头未标时区，不可与 lastTradeTime 混读。
+            # spot 可能已被 CNBC 实时价覆写，与链口径不同步，来源在此标明。
+            "spotSource": spx_spot_source,
+            "gexBasis": "cboe_delayed_option_chain_oi_as_of_lastTradeTime",
+        },
         "pcHistory": pc_history,
         "history": history_rows,
         "scenarios": scenarios,
