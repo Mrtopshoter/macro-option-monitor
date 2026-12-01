@@ -155,6 +155,8 @@ def fetch_cboe_equity_or_index_history(cboe_sym: str) -> Dict[str, Any]:
     except Exception:
         pass
 
+    last_trade_date: Optional[str] = None
+    last_trade_close: Optional[float] = None
     try:
         q_obj = json.loads(http_get_text(quote_url, timeout=10))
         q_data = q_obj.get("data", {})
@@ -165,6 +167,13 @@ def fetch_cboe_equity_or_index_history(cboe_sym: str) -> Dict[str, Any]:
             latest_price = round(cp, 2)
         if pv > 0 and math.isfinite(pv):
             prev_close = round(pv, 2)
+        # 行情端点的 close 是 last_trade_time 当日的收盘价（与 current_price 的延迟快照口径不同），
+        # 单独带出供历史序列补缺使用；注意 payload 的 timestamp 不是交易日期、不可混用。
+        ltt = str(q_data.get("last_trade_time") or "")
+        cl = float(q_data.get("close", 0) or 0)
+        if len(ltt) >= 10 and cl > 0 and math.isfinite(cl):
+            last_trade_date = ltt[:10]
+            last_trade_close = round(cl, 2)
     except Exception:
         pass
 
@@ -176,14 +185,28 @@ def fetch_cboe_equity_or_index_history(cboe_sym: str) -> Dict[str, Any]:
         "latest": latest_price,
         "prev_close": prev_close,
         "timestamp": last_time,
+        "lastTradeDate": last_trade_date,
+        "lastTradeClose": last_trade_close,
         "series": series,
     }
 
 
 def fetch_yahoo_fallback(symbol: str, range_str: str = "6mo") -> Dict[str, Any]:
     encoded = urllib.parse.quote(symbol)
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range={range_str}&interval=1d"
-    text = http_get_text(url, timeout=10)
+    # query1 在部分出口 IP（如 GitHub Actions 机房段）会被 429，失败时换 query2 重试一次
+    text = ""
+    last_exc: Optional[Exception] = None
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            text = http_get_text(
+                f"https://{host}/v8/finance/chart/{encoded}?range={range_str}&interval=1d",
+                timeout=10,
+            )
+            break
+        except Exception as exc:
+            last_exc = exc
+    if not text:
+        raise RuntimeError(f"Yahoo chart fetch failed on both hosts for {symbol}: {last_exc}")
     payload = json.loads(text)
     result = payload["chart"]["result"][0]
     meta = result.get("meta", {})
@@ -216,21 +239,34 @@ def fetch_cross_asset_series(cboe_sym: str, yf_sym: str) -> Dict[str, Any]:
     # 旧逻辑在 Cboe 能给出最新价时直接返回，导致 history 出现整行缺失（NVDA=null）。
     res = fetch_cboe_equity_or_index_history(cboe_sym)
     gap_filled: List[str] = []
+    gap_sources: Dict[str, str] = {}
     try:
         yf_res = fetch_yahoo_fallback(yf_sym, "6mo")
         for d_str, v in yf_res["series"].items():
             if d_str not in res["series"]:
                 res["series"][d_str] = v
                 gap_filled.append(d_str)
+                gap_sources[d_str] = "yahoo"
         if res["latest"] is None:
             res["latest"] = yf_res["latest"]
         if res["prev_close"] is None:
             res["prev_close"] = yf_res["prev_close"]
         if res["timestamp"] is None:
             res["timestamp"] = yf_res["timestamp"]
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"  ! Yahoo 补缺失败 ({yf_sym}): {exc}", file=sys.stderr)
+    # 最后一道补缺：Cboe 行情端点的 close 是其 last_trade_time 当日的收盘价。
+    # 历史序列恰好缺最新交易日时（NVDA 的典型滞后形态），用该点补齐——
+    # 这一路不依赖 Yahoo，2026-12-01 CI 实测 Yahoo 整体失败时靠它兜底。
+    # 注意不可用 current_price/timestamp：那是延迟快照价与载荷时间，日期口径不对。
+    lt_date = res.get("lastTradeDate")
+    lt_close = res.get("lastTradeClose")
+    if lt_date and lt_close is not None and lt_date not in res["series"]:
+        res["series"][lt_date] = lt_close
+        gap_filled.append(lt_date)
+        gap_sources[lt_date] = "cboe_quote_close"
     res["gapFilledDates"] = sorted(gap_filled)
+    res["gapFillSources"] = gap_sources
     return res
 
 
@@ -869,6 +905,10 @@ def build_dataset() -> Dict[str, Any]:
             "historyRows": len(history_rows),
             "crossAssetGapFilledDates": {
                 sym: yf_data.get(sym, {}).get("gapFilledDates", [])
+                for sym in ("^GSPC", "NVDA", "^VIX")
+            },
+            "crossAssetGapFillSources": {
+                sym: yf_data.get(sym, {}).get("gapFillSources", {})
                 for sym in ("^GSPC", "NVDA", "^VIX")
             },
         },
