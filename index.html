@@ -768,6 +768,7 @@
               <span class="tag-live-dot"></span>
               <span id="sync-timestamp-tag">实盘数据已对齐</span>
             </span>
+            <span id="session-badge" class="badge badge-neutral">时段判定中</span>
           </div>
           <div class="meta-line tabular">
             <span>SPX 现价: <strong id="hdr-spx" style="color:var(--text)">--</strong></span>
@@ -852,6 +853,10 @@
         <div>
           <strong style="color:var(--text);">4. 均线无量纲化 + 65日实盘时序</strong>
           <p style="margin-top:3px;">用 NVDA 相对 50 日均线偏离度替代死板的 $148 固定价位；新增过去 65 个交易日 VIX/COR1M/SKEW/DSPX 真实历史轨迹，直观复盘 10 月中旬 SKEW=168.6 的聪明钱预警。</p>
+        </div>
+        <div>
+          <strong style="color:var(--text);">5. 适配 23/5 交易：时段纪律层</strong>
+          <p style="margin-top:3px;">2026-12-06 起美股股票/ETF 进入 23/5 交易（夜盘 21:00–04:00 ET），但个股期权未延长、官方收盘价仍为 16:00 ET。本版新增<strong>时段纪律层</strong>：夜盘/盘前/盘后的逐笔报价只展示、不进入五维评分与 Checklist 判定；评分只认常规时段（09:30–16:00 ET）实时逐笔与官方收盘截面，节假日报价冻结时自动按休市处理。页头徽标实时标注当前时段与评分口径。</p>
         </div>
       </div>
     </details>
@@ -2157,6 +2162,80 @@ window.__INITIAL_MARKET_DATA__ = {"generatedAt":"2026-11-20 23:56 BJT (10:56 ET)
         return true;
       }
 
+      // === 23/5 时段纪律层 BEGIN ===
+      // 2026-12-06 起美股 23/5 交易：夜盘(21:00-04:00 ET)等非规时段的逐笔报价只展示、不进评分。
+      // 压力评分与 Checklist 只认常规时段(09:30-16:00 ET)的实时逐笔与官方收盘截面。
+      function etParts(date) {
+        const parts = {};
+        new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/New_York', weekday: 'short',
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+        }).formatToParts(date).forEach((p) => { parts[p.type] = p.value; });
+        return parts;
+      }
+
+      // 将 ET 墙上时间 (YYYY-MM-DD, HH:MM:SS) 换算为 epoch 毫秒（自动处理 EST/EDT）
+      function etWallToEpoch(dateStr, timeStr) {
+        const dp = dateStr.split('-').map(Number);
+        const tp = (timeStr || '00:00:00').split(':').map(Number);
+        const target = Date.UTC(dp[0], dp[1] - 1, dp[2], tp[0] || 0, tp[1] || 0, tp[2] || 0);
+        let guess = target;
+        for (let i = 0; i < 3; i++) {
+          const p = etParts(new Date(guess));
+          const asUTC = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour) % 24, Number(p.minute), Number(p.second));
+          const diff = target - asUTC;
+          guess += diff;
+          if (diff === 0) break;
+        }
+        return guess;
+      }
+
+      const SESSION_INFO = {
+        regular: { badge: 'badge-green', text: '常规时段 · 评分实时更新' },
+        night: { badge: 'badge-amber', text: '夜盘薄盘 · 仅展示，评分锁定收盘' },
+        pre: { badge: 'badge-amber', text: '盘前 · 仅展示，评分锁定收盘' },
+        post: { badge: 'badge-amber', text: '盘后 · 仅展示，评分锁定收盘' },
+        pause: { badge: 'badge-neutral', text: '维护休市 · 评分锁定收盘' },
+        closed: { badge: 'badge-neutral', text: '休市 · 评分锁定收盘' },
+        holiday: { badge: 'badge-neutral', text: '节假日休市 · 报价未更新，评分锁定收盘' }
+      };
+
+      // 返回 { key, scoring }：scoring=true 仅当常规时段且逐笔报价新鲜（节假日报价冻结时自动降级为休市）
+      function classifySession(tickDateStr, tickTimeStr, nowOverride) {
+        const now = nowOverride ? new Date(nowOverride) : new Date();
+        const p = etParts(now);
+        const wd = p.weekday;
+        const mins = (Number(p.hour) % 24) * 60 + Number(p.minute);
+        const H = 60;
+        let key;
+        if (wd === 'Sat') key = 'closed';
+        else if (wd === 'Sun') key = mins >= 21 * H ? 'night' : 'closed';
+        else if (wd === 'Fri' && mins >= 20 * H) key = 'closed';
+        else if (mins < 4 * H) key = 'night';
+        else if (mins < 9 * H + 30) key = 'pre';
+        else if (mins < 16 * H) key = 'regular';
+        else if (mins < 20 * H) key = 'post';
+        else if (mins < 21 * H) key = 'pause';
+        else key = 'night';
+
+        let scoring = key === 'regular';
+        if (scoring && tickDateStr && tickTimeStr) {
+          const ageMin = (now.getTime() - etWallToEpoch(tickDateStr, tickTimeStr)) / 60000;
+          if (ageMin > 15) { key = 'holiday'; scoring = false; }
+        }
+        return { key, scoring };
+      }
+
+      function renderSessionBadge(sess) {
+        const el = document.getElementById('session-badge');
+        if (!el || !sess) return;
+        const info = SESSION_INFO[sess.key] || SESSION_INFO.closed;
+        el.className = 'badge ' + info.badge;
+        el.textContent = info.text;
+      }
+      // === 23/5 时段纪律层 END ===
+
       // 浏览器端直接拉取 0 秒延迟盘中逐笔行情（无需等待 GitHub Actions 队列，消除 15 分钟延迟）
       async function fetchRealtimeTickOverlay() {
         const resp = await fetch(`${REALTIME_QUOTE_URL}&_=${Date.now()}`, { method: 'GET', cache: 'no-store' });
@@ -2178,6 +2257,11 @@ window.__INITIAL_MARKET_DATA__ = {"generatedAt":"2026-11-20 23:56 BJT (10:56 ET)
 
         if (!Object.keys(q).length) return false;
 
+        // 23/5 时段纪律：先判定当前 ET 时段，决定本轮逐笔是否可进入评分
+        const sess = classifySession(latestTickTime ? latestTickTime.slice(0, 10) : '', latestTickTime ? latestTickTime.slice(11, 19) : '');
+        const canScore = sess.scoring;
+        renderSessionBadge(sess);
+
         const mc = dataset.marketContext || (dataset.marketContext = {});
         const chain = dataset.spxChain || (dataset.spxChain = {});
         const liveVals = dataset.scenarios && dataset.scenarios.live ? dataset.scenarios.live.values : null;
@@ -2185,7 +2269,7 @@ window.__INITIAL_MARKET_DATA__ = {"generatedAt":"2026-11-20 23:56 BJT (10:56 ET)
         if (q['.SPX']) {
           mc.spxSpot = q['.SPX'];
           chain.spot = q['.SPX'];
-          if (chain.gammaFlipStrike && liveVals) {
+          if (chain.gammaFlipStrike && liveVals && canScore) {
             const flipPct = Number((((q['.SPX'] - chain.gammaFlipStrike) / chain.gammaFlipStrike) * 100).toFixed(2));
             chain.spotVsFlipPct = flipPct;
             liveVals.spotVsFlipPct = flipPct;
@@ -2194,15 +2278,15 @@ window.__INITIAL_MARKET_DATA__ = {"generatedAt":"2026-11-20 23:56 BJT (10:56 ET)
 
         if (q['NVDA']) {
           mc.nvdaSpot = q['NVDA'];
-          if (mc.nvdaSma50 && liveVals) {
+          if (mc.nvdaSma50 && liveVals && canScore) {
             const maPct = Number((((q['NVDA'] - mc.nvdaSma50) / mc.nvdaSma50) * 100).toFixed(2));
             mc.nvdaVsSma50Pct = maPct;
             liveVals.nvdaVsSma50 = maPct;
           }
         }
 
-        if (q['.VIX']) { mc.vixLive = q['.VIX']; if (liveVals) liveVals.vix = q['.VIX']; }
-        if (q['.VVIX']) { mc.vvix = q['.VVIX']; if (liveVals) liveVals.vvix = q['.VVIX']; }
+        if (q['.VIX']) { mc.vixLive = q['.VIX']; if (liveVals && canScore) liveVals.vix = q['.VIX']; }
+        if (q['.VVIX']) { mc.vvix = q['.VVIX']; if (liveVals && canScore) liveVals.vvix = q['.VVIX']; }
         if (q['.VIX9D']) mc.vix9d = q['.VIX9D'];
         if (q['.VIX3M']) mc.vix3m = q['.VIX3M'];
         if (q['.DSPX']) {
@@ -2210,10 +2294,10 @@ window.__INITIAL_MARKET_DATA__ = {"generatedAt":"2026-11-20 23:56 BJT (10:56 ET)
           if (dataset.scenarios && dataset.scenarios.live) dataset.scenarios.live.officialDspx = q['.DSPX'];
         }
         if (q['.VIXEQ']) mc.vixeq = q['.VIXEQ'];
-        if (q['.COR1M']) { mc.cor1m = q['.COR1M']; if (liveVals) liveVals.cor1m = q['.COR1M']; }
+        if (q['.COR1M']) { mc.cor1m = q['.COR1M']; if (liveVals && canScore) liveVals.cor1m = q['.COR1M']; }
 
         const vLive = mc.vixLive || (liveVals && liveVals.vix);
-        if (vLive && liveVals) {
+        if (vLive && liveVals && canScore) {
           if (mc.vix3m) liveVals.vixVix3m = Number((vLive / mc.vix3m).toFixed(2));
           if (mc.vix9d) liveVals.vix9dVix = Number((mc.vix9d / vLive).toFixed(2));
           if (mc.vixeq) {
@@ -2232,6 +2316,9 @@ window.__INITIAL_MARKET_DATA__ = {"generatedAt":"2026-11-20 23:56 BJT (10:56 ET)
               `浏览器 0 延迟实时逐笔 (${tickDate} ${etClock} ET: SPX ${mc.spxSpot?.toFixed(2)}, VIX ${mc.vixLive?.toFixed(2)}, COR1M ${mc.cor1m?.toFixed(2)}) ` +
               `+ SPX 期权链快照 (${(chain.activeContracts || 0).toLocaleString()} 张合约, ${chain.timestamp || ''}) ` +
               `+ Cboe 日终结算 P/C & SKEW (${dataset.putCallDate || dataset.alignedIndexDate || ''})`;
+            if (!canScore) {
+              dataset.scenarios.live.note += ' ｜ 当前非规时段：逐笔仅作展示，压力评分与 Checklist 锁定最近常规收盘截面';
+            }
           }
           // 将当日实时点追加/刷新至 65 日演化曲线最末端，保证历史图右端同步跳动
           if (Array.isArray(dataset.history) && dataset.history.length && vLive) {
@@ -2261,7 +2348,7 @@ window.__INITIAL_MARKET_DATA__ = {"generatedAt":"2026-11-20 23:56 BJT (10:56 ET)
           }
         }
 
-        if (activeScenarioKey === 'live' && liveVals) {
+        if (activeScenarioKey === 'live' && liveVals && canScore) {
           state = { ...liveVals };
         }
         renderScenarioButtons();
@@ -2351,6 +2438,7 @@ window.__INITIAL_MARKET_DATA__ = {"generatedAt":"2026-11-20 23:56 BJT (10:56 ET)
         document.getElementById('btn-sync-live').addEventListener('click', () => syncLiveMarketData(false));
 
         updateAll();
+        renderSessionBadge(classifySession('', ''));
 
         // 公网浏览器环境下：打开即刻拉取 0 延迟逐笔报价，之后每 20 秒自动刷新盘口价格、每 5 分钟同步一次全量期权链 GEX
         const host = window.location.hostname || '';
