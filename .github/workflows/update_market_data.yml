@@ -1,17 +1,29 @@
-name: Sync Cboe & Yahoo Market Data to GitHub Pages
+name: Sync Cboe & CNBC Market Data to GitHub Pages
 
 on:
   push:
     branches: ["main"]
+    paths-ignore:
+      - "data/latest_market_data.json"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Fetch mode (auto | full | intraday)"
+        required: false
+        default: "full"
+        type: choice
+        options:
+          - full
+          - intraday
   schedule:
-    # 美股盘前至盘后（周一至周五 UTC 13:00-22:50，对应美东 08:00-17:50）每 10 分钟同步一次全量期权链 GEX
-    - cron: "*/10 13-22 * * 1-5"
-    # 美股每日期权与指数官方结算后汇总更新（UTC 23:30，对应美东 18:30）
-    - cron: "30 23 * * 1-5"
+    # DST-safe intraday window: covers 09:30-16:15 ET in both EDT (UTC-4) and EST (UTC-5);
+    # the fast Python US-holiday & RTH gate skips holidays and outside-RTH ticks cleanly.
+    - cron: "*/15 13-21 * * 1-5"
+    # EOD full settlement run: 00:17 UTC Tue-Sat (19:17 EST / 20:17 EDT Mon-Fri, after Cboe EOD CSVs & P/C settle)
+    - cron: "17 0 * * 2-6"
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -28,17 +40,135 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Fetch latest Cboe & Yahoo market data
+      - name: US-holiday & RTH schedule gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_EXPR: ${{ github.event.schedule }}
+          DISPATCH_MODE: ${{ github.event.inputs.mode }}
         run: |
-          python3 update_data.py || echo "Warning: Live fetch encountered transient error; falling back to latest committed snapshot."
+          python3 - <<'PY'
+          import datetime as dt
+          import os
+          import update_data
+
+          event = os.environ.get("EVENT_NAME", "")
+          sched = os.environ.get("SCHEDULE_EXPR", "")
+          dispatch_mode = os.environ.get("DISPATCH_MODE", "full") or "full"
+          out_path = os.environ["GITHUB_OUTPUT"]
+
+          now_et = dt.datetime.now(update_data.NY_TZ)
+          today = now_et.date()
+          holidays = update_data.us_market_holidays(today.year)
+          is_holiday = today in holidays
+          is_weekday = today.weekday() < 5
+
+          should_run = True
+          mode = "full"
+          reason = f"event={event}"
+
+          if event == "workflow_dispatch":
+              mode = "intraday" if dispatch_mode == "intraday" else "full"
+          elif event == "push":
+              mode = "full"
+          elif event == "schedule":
+              if sched == "17 0 * * 2-6":
+                  mode = "full"
+                  if not is_weekday or is_holiday:
+                      should_run = False
+                      reason = f"EOD skipped on non-trading ET date {today} (holiday={is_holiday})"
+              else:
+                  mode = "intraday"
+                  now_min = now_et.hour * 60 + now_et.minute
+                  close_min = 13 * 60 + 30 if update_data.is_us_early_close(today) else 16 * 60 + 15
+                  open_min = 9 * 60 + 30
+                  if not is_weekday or is_holiday:
+                      should_run = False
+                      reason = f"Intraday skipped on non-trading ET date {today} (holiday={is_holiday})"
+                  elif not (open_min <= now_min <= close_min):
+                      should_run = False
+                      reason = f"Intraday skipped outside RTH ({now_et.strftime('%H:%M ET')})"
+                  else:
+                      reason = f"Intraday RTH active ({now_et.strftime('%H:%M ET')})"
+
+          print(f"Gate decision: should_run={should_run}, mode={mode} ({reason})")
+          with open(out_path, "a", encoding="utf-8") as f:
+              f.write(f"should_run={'true' if should_run else 'false'}\n")
+              f.write(f"mode={mode}\n")
+          PY
+
+      - name: Run offline unit and frontend tests
+        if: steps.gate.outputs.should_run == 'true'
+        run: |
+          if [ -d tests ]; then
+            python3 -m unittest discover -s tests -v
+          fi
+          if [ -f tests/test_frontend.mjs ]; then
+            node --test tests/test_frontend.mjs
+          fi
+
+      - name: Cache ETag metadata
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .cache/etag_cache.json
+          key: etag-cache-${{ github.run_id }}
+          restore-keys: |
+            etag-cache-
+
+      - name: Fetch latest market data
+        if: steps.gate.outputs.should_run == 'true'
+        run: |
+          mkdir -p .cache
+          if [ -f data/latest_market_data.json ]; then
+            cp data/latest_market_data.json /tmp/prev_market_data.json
+          fi
+          python3 update_data.py \
+            --mode "${{ steps.gate.outputs.mode }}" \
+            --etag-cache .cache/etag_cache.json
+
+      - name: Validate snapshot & compare payloadHash
+        id: validate
+        if: steps.gate.outputs.should_run == 'true'
+        run: |
+          set +e
+          python3 scripts/validate_snapshot.py \
+            data/latest_market_data.json \
+            --html index.html \
+            --check-unchanged /tmp/prev_market_data.json \
+            --github-output "$GITHUB_OUTPUT"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; then
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: Persist updated snapshot to main
+        if: steps.gate.outputs.should_run == 'true' && steps.validate.outputs.changed == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          if git status --porcelain data/latest_market_data.json index.html | grep -q .; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add data/latest_market_data.json
+            if git status --porcelain index.html | grep -q .; then
+              git add index.html
+            fi
+            git commit -m "chore(data): update market snapshot (${{ steps.gate.outputs.mode }}) $(date -u +%F) [skip ci]"
+            git pull --rebase -X theirs origin main
+            git push origin HEAD:main
+          fi
 
       - name: Assemble static site bundle
+        if: steps.gate.outputs.should_run == 'true' && (steps.validate.outputs.changed == 'true' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: |
           mkdir -p _site/data
           cp index.html _site/index.html
@@ -46,13 +176,16 @@ jobs:
           touch _site/.nojekyll
 
       - name: Configure GitHub Pages
+        if: steps.gate.outputs.should_run == 'true' && (steps.validate.outputs.changed == 'true' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
+        if: steps.gate.outputs.should_run == 'true' && (steps.validate.outputs.changed == 'true' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-pages-artifact@v4
         with:
           path: "_site"
 
       - name: Deploy to GitHub Pages
         id: deployment
+        if: steps.gate.outputs.should_run == 'true' && (steps.validate.outputs.changed == 'true' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/deploy-pages@v4
