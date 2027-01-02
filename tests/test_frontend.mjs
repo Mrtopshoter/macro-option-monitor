@@ -34,7 +34,13 @@ function extractMacroParts() {
   );
   assert.ok(appMatch, 'Failed to locate #macro-app-script in index.html');
 
+  const themeInitMatch = MACRO_HTML.match(
+    /<script id="macro-theme-init-script">([\s\S]*?)<\/script>/
+  );
+  assert.ok(themeInitMatch, 'Failed to locate #macro-theme-init-script in index.html');
+
   return {
+    themeInitScript: themeInitMatch[1],
     dataScript: dataMatch[1],
     coreScript: coreMatch[1],
     appScript: appMatch[1]
@@ -382,6 +388,9 @@ function createMiniDom(htmlSource) {
       },
       focus() {},
       select() {},
+      getContext() {
+        return { canvas: el };
+      },
       getBoundingClientRect() {
         return { width: 120, height: 40, left: 0, top: 0 };
       },
@@ -442,11 +451,94 @@ function createMiniDom(htmlSource) {
   return { document };
 }
 
-function mountMacroApp({ location, fetchImpl } = {}) {
-  const { dataScript, coreScript, appScript } = extractMacroParts();
+function mountMacroApp({
+  location,
+  fetchImpl,
+  localStorageData,
+  prefersDark = false,
+  withMockChart = false
+} = {}) {
+  const { themeInitScript, dataScript, coreScript, appScript } = extractMacroParts();
   const { document } = createMiniDom(MACRO_HTML);
   const winListeners = new Map();
+  const vvListeners = new Map();
+  const mqListeners = new Set();
+  const pendingTimers = new Map();
   let timerSeq = 0;
+  let currentPrefersDark = Boolean(prefersDark);
+
+  const storageMap = new Map(Object.entries(localStorageData || {}));
+  const localStorageMock = {
+    getItem(k) {
+      return storageMap.has(String(k)) ? storageMap.get(String(k)) : null;
+    },
+    setItem(k, v) {
+      storageMap.set(String(k), String(v));
+    },
+    removeItem(k) {
+      storageMap.delete(String(k));
+    },
+    clear() {
+      storageMap.clear();
+    },
+    _map: storageMap
+  };
+
+  const matchMediaMock = (query) => {
+    const isDarkQuery = String(query).includes('prefers-color-scheme: dark');
+    return {
+      media: String(query),
+      get matches() {
+        return isDarkQuery ? currentPrefersDark : false;
+      },
+      addEventListener(type, fn) {
+        if (type === 'change' && isDarkQuery) mqListeners.add(fn);
+      },
+      removeEventListener(type, fn) {
+        if (type === 'change') mqListeners.delete(fn);
+      },
+      addListener(fn) {
+        if (isDarkQuery) mqListeners.add(fn);
+      }
+    };
+  };
+
+  const chartInstances = {};
+  const resizeObserverCallbacks = [];
+  let MockChart = undefined;
+  if (withMockChart) {
+    MockChart = class MockChart {
+      static defaults = { font: {}, color: '#666', borderColor: '#ccc' };
+      constructor(ctx, config) {
+        this.ctx = ctx;
+        this.config = config;
+        this.data = config.data;
+        this.options = config.options;
+        this.updateCount = 0;
+        this.resizeCount = 0;
+        const canvasId = ctx && ctx.canvas && ctx.canvas.id;
+        if (canvasId) chartInstances[canvasId] = this;
+      }
+      update() {
+        this.updateCount += 1;
+      }
+      resize() {
+        this.resizeCount += 1;
+      }
+    };
+  }
+
+  class MockResizeObserver {
+    constructor(cb) {
+      this._cb = cb;
+      this.observed = [];
+      resizeObserverCallbacks.push(this);
+    }
+    observe(target) {
+      this.observed.push(target);
+    }
+    disconnect() {}
+  }
 
   const windowObj = {
     document,
@@ -455,6 +547,20 @@ function mountMacroApp({ location, fetchImpl } = {}) {
     innerWidth: 1440,
     innerHeight: 900,
     navigator: {},
+    localStorage: localStorageMock,
+    matchMedia: matchMediaMock,
+    ResizeObserver: MockResizeObserver,
+    visualViewport: {
+      addEventListener(type, fn) {
+        if (!vvListeners.has(type)) vvListeners.set(type, []);
+        vvListeners.get(type).push(fn);
+      },
+      dispatchEvent(evt) {
+        const fns = vvListeners.get(evt.type) || [];
+        for (const fn of fns) fn(evt);
+      }
+    },
+    ...(MockChart ? { Chart: MockChart } : {}),
     fetch: fetchImpl || (async () => { throw new Error('offline mock fetch'); }),
     addEventListener(type, fn) {
       if (!winListeners.has(type)) winListeners.set(type, []);
@@ -464,8 +570,14 @@ function mountMacroApp({ location, fetchImpl } = {}) {
       const fns = winListeners.get(evt.type) || [];
       for (const fn of fns) fn(evt);
     },
-    setTimeout: () => ++timerSeq,
-    clearTimeout: () => {},
+    setTimeout: (fn) => {
+      const id = ++timerSeq;
+      if (typeof fn === 'function') pendingTimers.set(id, fn);
+      return id;
+    },
+    clearTimeout: (id) => {
+      pendingTimers.delete(id);
+    },
     setInterval: () => ++timerSeq,
     clearInterval: () => {},
     URL: { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} },
@@ -504,6 +616,10 @@ function mountMacroApp({ location, fetchImpl } = {}) {
        getActiveScenarioKey: () => activeScenarioKey,
        getManualChecklist: () => manualChecklist,
        getLastEvaluation: () => lastEvaluation,
+       getCurrentTheme,
+       applyTheme,
+       applyChartTheme,
+       resizeAllCharts,
        applyIncomingDataset,
        syncLiveMarketData,
        fetchRealtimeTickOverlay,
@@ -512,6 +628,8 @@ function mountMacroApp({ location, fetchImpl } = {}) {
      window.addEventListener('DOMContentLoaded'`
   );
 
+  // Execute zero-FOUC theme bootstrapper in <head> before app scripts
+  vm.runInNewContext(themeInitScript, windowObj, { filename: 'index.html#macro-theme-init' });
   vm.runInNewContext(dataScript, windowObj, { filename: 'index.html#embedded-data' });
   vm.runInNewContext(coreScript, windowObj, { filename: 'index.html#macro-core' });
   vm.runInNewContext(instrumentedAppScript, windowObj, { filename: 'index.html#macro-app' });
@@ -521,7 +639,26 @@ function mountMacroApp({ location, fetchImpl } = {}) {
     window: windowObj,
     document,
     Core: windowObj.__MACRO_CORE__,
-    hooks: windowObj.__APP_HOOKS__
+    hooks: windowObj.__APP_HOOKS__,
+    localStorage: localStorageMock,
+    charts: chartInstances,
+    Chart: MockChart,
+    triggerSystemThemeChange(darkBool) {
+      currentPrefersDark = Boolean(darkBool);
+      for (const fn of mqListeners) {
+        fn({ matches: currentPrefersDark, media: '(prefers-color-scheme: dark)' });
+      }
+    },
+    flushTimers() {
+      const fns = Array.from(pendingTimers.values());
+      pendingTimers.clear();
+      for (const fn of fns) fn();
+    },
+    triggerChartsGridResize(width, height) {
+      for (const ro of resizeObserverCallbacks) {
+        ro._cb([{ contentRect: { width, height } }]);
+      }
+    }
   };
 }
 
@@ -1084,4 +1221,215 @@ test('5.2 Export button & fallback modal emit valid schema-complete riskControlS
   assert.equal(parsed.shortPutAllowed, embeddedData.riskControlSignal.shortPutAllowed);
   assert.equal(parsed.recommendedRho, embeddedData.riskControlSignal.recommendedRho);
   assert.equal(parsed.stressIvShockPts, embeddedData.riskControlSignal.stressIvShockPts);
+});
+
+// =============================================================================
+// Suite 6: Institutional Dark Mode Toggle, Chart.js Re-Theming & iPhone Duo Adaptation
+// =============================================================================
+
+test('6.1 Dark/Light toggle button flips data-theme, aria-pressed, label, #meta-theme-color, persists to localStorage, and re-themes all 4 Chart.js charts (incl. SPX line)', () => {
+  const { document, localStorage, charts, Chart } = mountMacroApp({
+    prefersDark: false,
+    withMockChart: true
+  });
+
+  const btn = document.getElementById('btn-theme-toggle');
+  const label = document.getElementById('theme-toggle-label');
+  const meta = document.getElementById('meta-theme-color');
+  assert.ok(btn && label && meta, 'Theme toggle button, label, and #meta-theme-color must exist');
+
+  // Initial state: light mode
+  assert.equal(document.documentElement.getAttribute('data-theme'), 'light');
+  assert.equal(btn.getAttribute('aria-pressed'), 'false');
+  assert.equal(label.textContent.trim(), '深色模式');
+  assert.equal(meta.getAttribute('content'), '#f8fafc');
+  assert.equal(localStorage.getItem('macro_option_monitor_theme'), null);
+
+  // Switch history chart to skew_spx mode and verify light-mode SPX line color
+  const skewTab = document.querySelector('#hist-tabs .tab-btn[data-mode="skew_spx"]');
+  assert.ok(skewTab, 'skew_spx tab button must exist');
+  skewTab.click();
+  assert.equal(charts.historyChart.data.datasets[1].borderColor, '#0f172a');
+  assert.equal(charts.termChart.data.datasets[0].pointBackgroundColor, '#ffffff');
+  assert.equal(charts.termChart.options.scales.y.grid.color, '#f1f5f9');
+
+  // Click toggle -> dark mode
+  btn.click();
+  assert.equal(document.documentElement.getAttribute('data-theme'), 'dark');
+  assert.equal(btn.getAttribute('aria-pressed'), 'true');
+  assert.equal(label.textContent.trim(), '浅色模式');
+  assert.equal(meta.getAttribute('content'), '#0b1120');
+  assert.equal(localStorage.getItem('macro_option_monitor_theme'), 'dark');
+
+  // Chart.js defaults and all 4 chart instances must reflect institutional dark palette
+  assert.equal(Chart.defaults.color, '#cbd5e1');
+  assert.equal(Chart.defaults.borderColor, '#334563');
+  assert.equal(charts.historyChart.data.datasets[1].borderColor, '#e2e8f0', 'SPX line must be bright #e2e8f0 in dark mode');
+  assert.equal(charts.termChart.data.datasets[0].pointBackgroundColor, '#111827');
+  assert.equal(charts.termChart.options.scales.y.grid.color, '#1f2d42');
+  assert.equal(charts.strikeGexChart.options.scales.y.grid.color, '#1f2d42');
+  assert.equal(charts.flowChart.options.scales.y.grid.color, '#1f2d42');
+  assert.ok(
+    charts.flowChart.data.datasets[1].backgroundColor.every((c) => String(c).startsWith('rgba(')),
+    'flowChart 5D-avg bars must use readable translucent fills in dark mode'
+  );
+  assert.equal(charts.termChart.options.plugins.legend.labels.color, '#cbd5e1');
+  assert.equal(charts.termChart.options.plugins.tooltip.borderColor, '#334563');
+
+  // Also verify COR1M blue series brightens to #60a5fa in dark mode
+  const corTab = document.querySelector('#hist-tabs .tab-btn[data-mode="cor_vix"]');
+  corTab.click();
+  assert.equal(charts.historyChart.data.datasets[1].borderColor, '#60a5fa');
+
+  // Click toggle again -> light mode
+  btn.click();
+  assert.equal(document.documentElement.getAttribute('data-theme'), 'light');
+  assert.equal(btn.getAttribute('aria-pressed'), 'false');
+  assert.equal(label.textContent.trim(), '深色模式');
+  assert.equal(meta.getAttribute('content'), '#f8fafc');
+  assert.equal(localStorage.getItem('macro_option_monitor_theme'), 'light');
+  assert.equal(charts.historyChart.data.datasets[1].borderColor, '#1d4ed8');
+  skewTab.click();
+  assert.equal(charts.historyChart.data.datasets[1].borderColor, '#0f172a');
+});
+
+test('6.2 System prefers-color-scheme fallback when localStorage is empty & user override precedence', () => {
+  // Empty localStorage + system prefers dark -> boots directly into dark mode (zero-FOUC)
+  const darkSys = mountMacroApp({ prefersDark: true, withMockChart: true });
+  assert.equal(darkSys.document.documentElement.getAttribute('data-theme'), 'dark');
+  assert.equal(darkSys.document.getElementById('meta-theme-color').getAttribute('content'), '#0b1120');
+  assert.equal(darkSys.document.getElementById('btn-theme-toggle').getAttribute('aria-pressed'), 'true');
+  assert.equal(darkSys.document.getElementById('theme-toggle-label').textContent.trim(), '浅色模式');
+  assert.equal(darkSys.localStorage.getItem('macro_option_monitor_theme'), null);
+
+  // Live OS switch to light follows system because no explicit user override is saved
+  darkSys.triggerSystemThemeChange(false);
+  assert.equal(darkSys.document.documentElement.getAttribute('data-theme'), 'light');
+  assert.equal(darkSys.document.getElementById('meta-theme-color').getAttribute('content'), '#f8fafc');
+
+  // User clicks toggle to save explicit dark override; subsequent OS switch to light must NOT override it
+  darkSys.document.getElementById('btn-theme-toggle').click();
+  assert.equal(darkSys.localStorage.getItem('macro_option_monitor_theme'), 'dark');
+  darkSys.triggerSystemThemeChange(false);
+  assert.equal(darkSys.document.documentElement.getAttribute('data-theme'), 'dark');
+
+  // Saved light override in localStorage beats prefersDark: true on initial boot
+  const savedLight = mountMacroApp({
+    prefersDark: true,
+    localStorageData: { macro_option_monitor_theme: 'light' }
+  });
+  assert.equal(savedLight.document.documentElement.getAttribute('data-theme'), 'light');
+  assert.equal(savedLight.document.getElementById('meta-theme-color').getAttribute('content'), '#f8fafc');
+});
+
+test('6.3 iPhone Duo CSS/HTML adaptation rules & debounced live fold/unfold Chart.js resize', () => {
+  // Viewport & theme-color meta tags
+  assert.match(
+    MACRO_HTML,
+    /<meta\s+name="viewport"\s+content="width=device-width,\s*initial-scale=1\.0,\s*viewport-fit=cover"\s*\/>/,
+    'Must declare viewport-fit=cover for edge-to-edge Dynamic Island / safe-area'
+  );
+  assert.match(
+    MACRO_HTML,
+    /<meta\s+name="theme-color"\s+id="meta-theme-color"\s+content="#f8fafc"\s*\/>/,
+    'Must declare #meta-theme-color for dynamic status bar blending'
+  );
+
+  // CSS Viewport Segments hinge alignment (IACVT-safe env() fallbacks, symmetric safe-area padding, all multi-col grids & modal alignment)
+  assert.match(MACRO_HTML, /@media\s*\(horizontal-viewport-segments:\s*2\)/, 'Must include horizontal-viewport-segments: 2 media query');
+  assert.match(MACRO_HTML, /env\(viewport-segment-left\s+1\s+0,\s*0px\)/, 'Must provide IACVT-safe fallback for viewport-segment-left 1 0');
+  assert.match(MACRO_HTML, /env\(viewport-segment-right\s+0\s+0,\s*0px\)/, 'Must provide IACVT-safe fallback for viewport-segment-right 0 0');
+  assert.doesNotMatch(MACRO_HTML, /env\(viewport-segment-(?:left|right)\s+[01]\s+0\)/, 'Must never omit fallback inside viewport-segment env()');
+
+  const duoBlockMatch = MACRO_HTML.match(/@media\s*\(horizontal-viewport-segments:\s*2\)\s*\{([\s\S]*?)\n    \}/);
+  assert.ok(duoBlockMatch, 'Must extract @media (horizontal-viewport-segments: 2) CSS block');
+  const duoBlock = duoBlockMatch[1];
+  for (const sel of ['.charts-grid', '.checklist-grid', '.indicators-grid', '.stages-grid', '.hysteresis-strip', '.pillar-strip', '.tech-chains-grid', '.audit-grid']) {
+    assert.ok(duoBlock.includes(sel), `Dual-segment hinge rule must include ${sel}`);
+  }
+  assert.match(duoBlock, /--duo-pad-x:\s*max\(16px,\s*env\(safe-area-inset-left,\s*0px\),\s*env\(safe-area-inset-right,\s*0px\)\)/, 'Dual-segment container must use symmetric safe-area padding to keep 2-col gap centered on hinge');
+  assert.match(duoBlock, /\.tech-chain-card:last-child:nth-child\(odd\)\s*\{\s*grid-column:\s*auto;/, 'Dual-segment mode must prevent odd tech-chain card from straddling hinge');
+  assert.match(duoBlock, /\.modal-backdrop\s*\{[\s\S]*?justify-content:\s*flex-start;/, 'Dual-segment modal must align inside segment (0,0) instead of straddling hinge');
+
+  // Dual-pane 700px breakpoints & unfolded book posture fixes
+  assert.match(
+    MACRO_HTML,
+    /@media\s*\(max-width:\s*699px\)\s*\{\s*\.charts-grid\s*\{\s*grid-template-columns:\s*1fr;/,
+    '.charts-grid must remain 2 columns down to 700px and collapse only at max-width: 699px'
+  );
+  assert.match(
+    MACRO_HTML,
+    /@media\s*\(max-width:\s*699px\)\s*\{\s*\.checklist-grid\s*\{\s*grid-template-columns:\s*1fr;/,
+    '.checklist-grid must remain 2 columns down to 700px and collapse only at max-width: 699px'
+  );
+  assert.match(
+    MACRO_HTML,
+    /\.tab-group\s*\{[\s\S]*?max-width:\s*100%;[\s\S]*?overflow-x:\s*auto;/,
+    '.tab-group / #hist-tabs must apply horizontal scroll protection unconditionally (not only at <=420px)'
+  );
+  assert.match(
+    MACRO_HTML,
+    /@media\s*\(max-width:\s*1080px\)\s*and\s*\(min-width:\s*640px\)\s*\{\s*\.tech-chains-grid\s*\{\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/,
+    '.tech-chains-grid must stay 2 columns across unfolded 768x840 / 840x880 viewports'
+  );
+  assert.match(
+    MACRO_HTML,
+    /\.chk-panel-head\s*\{[\s\S]*?flex-wrap:\s*wrap;[\s\S]*?gap:/,
+    'Checklist panel headers must wrap cleanly with gap'
+  );
+
+  // Folded cover portrait (360x780 & 390x844) overflow & tap-target fixes
+  assert.match(
+    MACRO_HTML,
+    /#flow-consistency-warning,\s*#hysteresis-badge,[\s\S]*?white-space:\s*normal;/,
+    'Long warning and hysteresis badges must wrap to avoid horizontal overflow on cover portrait'
+  );
+  assert.match(
+    MACRO_HTML,
+    /@media\s*\(max-width:\s*600px\)\s*\{\s*\.pillar-strip\s*\{\s*grid-template-columns:\s*1fr;/,
+    '.pillar-strip must collapse to 1 column at <=600px'
+  );
+  assert.match(
+    MACRO_HTML,
+    /\.scenario-group\s*\{[\s\S]*?padding:\s*0\s+28px\s+2px\s+0;[\s\S]*?calc\(100%\s*-\s*24px\)/,
+    '.scenario-group must reserve trailing padding-right wider than its fade mask'
+  );
+
+  // Safe-area insets & touch ergonomics
+  for (const inset of ['safe-area-inset-top', 'safe-area-inset-bottom', 'safe-area-inset-left', 'safe-area-inset-right']) {
+    assert.ok(MACRO_HTML.includes(`env(${inset})`), `Must apply env(${inset}) protection`);
+  }
+  assert.match(MACRO_HTML, /@media\s*\(pointer:\s*coarse\)/, 'Must include coarse-pointer touch ergonomics');
+  assert.match(MACRO_HTML, /touch-action:\s*pan-y/, 'Range sliders must set touch-action: pan-y on touch screens');
+  assert.match(
+    MACRO_HTML,
+    /@media\s*\(pointer:\s*coarse\)[\s\S]*?input\[type="range"\]\.slider\s*\{[\s\S]*?height:\s*40px;[\s\S]*?padding:\s*17px\s+0;/,
+    'Coarse-pointer range slider must provide clickable vertical padding'
+  );
+  assert.match(
+    MACRO_HTML,
+    /@media\s*\(pointer:\s*coarse\)[\s\S]*?\.num-input\s*\{[\s\S]*?min-height:\s*55px;[\s\S]*?transform:\s*scale\(0\.8125\);/,
+    'Coarse-pointer .num-input must maintain >=44px scaled tap height after scale(0.8125)'
+  );
+
+  // Live fold / unfold reflow triggers resize() on all 4 Chart.js charts & ignores height-only RO no-ops
+  const { window, charts, flushTimers, triggerChartsGridResize } = mountMacroApp({ withMockChart: true });
+  const chartList = [charts.termChart, charts.strikeGexChart, charts.historyChart, charts.flowChart];
+  assert.equal(chartList.filter(Boolean).length, 4, 'All 4 Chart.js instances must be mounted');
+  chartList.forEach((ch) => assert.equal(ch.resizeCount, 0));
+
+  window.dispatchEvent({ type: 'orientationchange' });
+  window.visualViewport.dispatchEvent({ type: 'resize' });
+  flushTimers();
+  chartList.forEach((ch) => assert.equal(ch.resizeCount, 1, 'Debounced fold/unfold reflow must invoke chart.resize()'));
+
+  // Height-only ResizeObserver notification (width unchanged at mock 120) must be ignored
+  triggerChartsGridResize(120, 620);
+  flushTimers();
+  chartList.forEach((ch) => assert.equal(ch.resizeCount, 1, 'Height-only ResizeObserver change must not trigger redundant chart.resize()'));
+
+  // Width change (fold/unfold transition) must trigger chart.resize()
+  triggerChartsGridResize(736, 620);
+  flushTimers();
+  chartList.forEach((ch) => assert.equal(ch.resizeCount, 2, 'Width change on .charts-grid must invoke chart.resize()'));
 });
